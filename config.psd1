@@ -29,13 +29,6 @@
         'DBeaver.DBeaver.Community'
     )
 
-    VSCODE_EXTRA_EXT    = @(
-        '.bat', '.cmd', '.reg', '.vbs', '.inf', '.ahk'
-        '.env', '.conf', '.jsonc', '.lock', '.patch', '.nfo', '.srt', '.tf', '.manifest'
-        '.swift', '.kt', '.scala', '.proto', '.graphql', '.svelte', '.astro', '.gd', '.glsl', '.shader'
-        '.sln', '.vcxproj', '.props', '.targets', '.uproject', '.unity', '.asset', '.meta'
-    )
-
     TRASH               = @("Bing"
         "Spotify"
         "clipchamp"
@@ -49,6 +42,32 @@
         "Game"
         "GetHelp"
         "Notes"
+        "Solitaire"
+        "LinkedIn"
+        "WhatsApp"
+        "Adobe.*Express"
+        "Copilot"
+        "FeedbackHub"
+        "Getstarted"
+        "Skype"
+        "MicrosoftFamily"
+        "communicationsapps"
+        "WindowsMaps"
+        "ZuneVideo"
+        "M365Companions"
+        "PCManager"
+        "Facebook"
+        "TikTok"
+        "Netflix"
+        "PrimeVideo"
+        "Disney"
+        "king\.com"
+    )
+
+    # Desktop programs, exact key names under ...\CurrentVersion\Uninstall in the registry (TRASH only matches Store apps)
+    TRASH_PROGRAMS      = @(
+        'OneDriveSetup.exe'
+        'Spotify'
     )
 
     BENCHMARK_TRASH     = @(

@@ -40,62 +40,31 @@ function step($what, $action, $okExitCodes = @()) {
     }
     catch { addFailure $what $_ }
 }
-function writeProp($verb, $name, $value, $target) {
+function writeProp($verb, $name, $value) {
     Write-Host "  $verb " -ForegroundColor DarkGray -NoNewline
-    if ($target) { Write-Host "$target " -ForegroundColor Magenta -NoNewline }
     Write-Host $name -ForegroundColor Yellow -NoNewline
     Write-Host ' => ' -ForegroundColor DarkGray -NoNewline
     Write-Host $value -ForegroundColor Green
 }
-function createProp($path, $name, $property, $value, $target) {
-    writeProp 'CREATING:' $name $value $target
-    try { New-ItemProperty -Path $path -Name $name -PropertyType $property -Value $value -Force | Out-Null }
-    catch { addFailure "Set $path\$name" $_ }
-}
-function setProp($path, $name, $value, $target) {
-    writeProp 'SETTING:' $name $value $target
+function setProp($path, $name, $value) {
+    writeProp 'SETTING:' $name $value
     try { Set-ItemProperty -Path $path -Name $name -Value $value -Force | Out-Null }
     catch { addFailure "Set $path\$name" $_ }
 }
-function Update-Path {
-    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path = "$machinePath;$userPath"
-}
-function VScodeCustomization {
-    $DirPath = "Registry::HKEY_CLASSES_ROOT\Directory\shell\VSCode"
-    $DirBgPath = "Registry::HKEY_CLASSES_ROOT\Directory\Background\shell\VSCode"
-    $codePathFull = (Get-Command "code").Path
-    if ($codePathFull.Contains("AppData")) {
-        $ReplaceToThisPoint = $codePathFull.indexOf("\Programs")
-        $codePathFull = $codePathFull.Replace($codePathFull.Substring(0, $ReplaceToThisPoint), "%LOCALAPPDATA%")
+# winget refuses to remove per-user programs when run as administrator, so this runs the program's own uninstaller.
+# OneDrive's returns an error code even when it worked, so success = the program's registry key is gone.
+function uninstallProgram($name) {
+    foreach ($root in 'HKEY_CURRENT_USER\Software', 'HKEY_LOCAL_MACHINE\Software', 'HKEY_LOCAL_MACHINE\Software\WOW6432Node') {
+        $key = "$root\Microsoft\Windows\CurrentVersion\Uninstall\$name"
+        if (!(Test-Path "Registry::$key")) { continue }
+        $command = [Microsoft.Win32.Registry]::GetValue($key, 'QuietUninstallString', $null)
+        if (!$command) { $command = [Microsoft.Win32.Registry]::GetValue($key, 'UninstallString', $null) }
+        if ($command -notmatch '^\s*"?(.+?\.exe)"?\s*(.*)$') { throw "no usable uninstall command in $key" }
+        [Diagnostics.Process]::Start($Matches[1], $Matches[2]).WaitForExit(120000) | Out-Null
+        # Some uninstallers finish in a second process
+        for ($s = 0; $s -lt 30 -and (Test-Path "Registry::$key"); $s++) { Start-Sleep 1 }
+        if (Test-Path "Registry::$key") { throw "still installed after running: $command" }
     }
-    $VSCodeoffset = $codePathFull.IndexOf("\bin\code.cmd")
-    $VSCodeExec = (Join-Path $codePathFull.Substring(0, $VSCodeOffset) "Code.exe")
-    New-Item -Path $DirPath -Force | Out-Null
-    New-Item -Path "$DirPath\command" -Force | Out-Null
-    New-Item -Path $DirBgPath -Force | Out-Null
-    New-Item -Path "$DirBgPath\command" -Force | Out-Null
-
-    # VS Code's installer registers a VSCode.<ext> key for every file type it can edit
-    $extensions = @(Get-Item "Registry::HKEY_CLASSES_ROOT\VSCode.*" | ForEach-Object { $_.PSChildName.Substring(6) }) + $CONFIG.VSCODE_EXTRA_EXT
-    # Unknown = files without a registered type (LICENSE, Dockerfile)
-    $fileTypes = @('Unknown', 'SystemFileAssociations\text') + ($extensions | ForEach-Object { "SystemFileAssociations\$_" })
-    foreach ($type in $fileTypes) {
-        $startPath = "Registry::HKEY_CLASSES_ROOT\$type\shell\VSCode"
-        $typeName = Split-Path $type -Leaf
-        try { New-Item -Path "$startPath\command" -Force | Out-Null }
-        catch { addFailure "Create $startPath" $_; continue }
-        setProp $startPath '(default)' 'Open file in VSCode' $typeName
-        createProp $startPath 'Icon' ExpandString $VSCodeExec $typeName
-        createProp "$startPath\command" '(default)' ExpandString "`"$VSCodeExec`" `"%1`"" $typeName
-    }
-    setProp $DirPath '(default)' 'Open folder in VSCode' 'Folder'
-    createProp $DirPath 'Icon' ExpandString $VSCodeExec 'Folder'
-    createProp "$DirPath\command" '(default)' ExpandString "`"$VSCodeExec`" `"%1`"" 'Folder'
-    setProp $DirBgPath '(default)' 'Open folder in VSCode' 'Folder background'
-    createProp $DirBgPath 'Icon' ExpandString $VSCodeExec 'Folder background'
-    createProp "$DirBgPath\command" '(default)' ExpandString "`"$VSCodeExec`" `"%V`"" 'Folder background'
 }
 step 'Loading Appx module' { Import-Module Appx }
 $CONFIG = $null
@@ -114,12 +83,9 @@ foreach ($i in $SOFT) {
     step "Installing $i" { winget install $i --accept-source-agreements --accept-package-agreements } 0x8A15002B, 0x8A150061
 }
 
-step 'Refreshing PATH...' { Update-Path }
 # SET PASSWD AGE UNLIMITED
 step 'Setting password age to unlimited...' { net accounts /maxpwage:unlimited }
 
-#  VSCODE SHIT - ADD Open in VSCode to context menu
-if (!$benchmark) { step "Adding 'Open in VSCode' to context menu..." { VScodeCustomization } }
 # EXPLORER CUSTOMIZATION
 Write-Host "Customizing Explorer, taskbar and search..." -ForegroundColor Cyan
 $ExplorerKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
@@ -148,20 +114,46 @@ step 'Disabling taskbar widgets' { reg.exe add "HKLM\SOFTWARE\Policies\Microsoft
 
 
 # REMOVE TRASH
-$APPS = @()
-step 'Looking for preinstalled apps to remove' {
-    $TRASH = if ($benchmark) { ($CONFIG.BENCHMARK_TRASH + $CONFIG.TRASH) -join "|" } else { $CONFIG.TRASH -join "|" }
-    # An empty pattern would match, and remove, every app
-    if (!$TRASH) { throw 'the list of apps to remove is empty' }
-    $script:APPS = @(Get-AppxPackage -AllUsers | Where-Object Name -Match $TRASH)
+$TRASH_PROGRAMS = @()
+step 'Preparing list of programs to uninstall' { $script:TRASH_PROGRAMS = $CONFIG.TRASH_PROGRAMS }
+foreach ($i in $TRASH_PROGRAMS) { step "Uninstalling $i" { uninstallProgram $i } }
+# The default profile runs OneDriveSetup at the first sign-in of every new user
+step 'Stopping OneDrive setup for new users (1/3)' { reg.exe load HKLM\PC_PREP_DEFAULT "$env:SystemDrive\Users\Default\NTUSER.DAT" }
+# 1 = value already removed
+step 'Stopping OneDrive setup for new users (2/3)' { reg.exe delete HKLM\PC_PREP_DEFAULT\Software\Microsoft\Windows\CurrentVersion\Run /v OneDriveSetup /f } 1
+step 'Stopping OneDrive setup for new users (3/3)' { reg.exe unload HKLM\PC_PREP_DEFAULT }
+
+# (?!) matches nothing; an empty pattern would match, and remove, every app
+$TRASH = '(?!)'
+step 'Preparing list of apps to remove' {
+    $list = @(if ($benchmark) { $CONFIG.BENCHMARK_TRASH }) + $CONFIG.TRASH -join '|'
+    if (!$list) { throw 'the list of apps to remove is empty' }
+    $script:TRASH = $list
 }
-foreach ($app in $APPS) {
-    if ($app.NonRemovable) {
-        Write-Host "Skipping $($app.Name), Windows does not allow removing it" -ForegroundColor DarkGray
-        continue
+# Provisioned = installed by Windows for every new user
+$PROVISIONED = @()
+step 'Looking for provisioned apps to remove' { $script:PROVISIONED = @(Get-AppxProvisionedPackage -Online | Where-Object DisplayName -Match $TRASH) }
+foreach ($app in $PROVISIONED) {
+    step "Deprovisioning $($app.PackageName)" { Remove-AppxProvisionedPackage -Online -AllUsers -PackageName $app.PackageName -ErrorAction Stop | Out-Null }
+}
+# -AllUsers needs the bundle, not the package inside it; Main then catches apps without a bundle
+foreach ($kind in 'Bundle', 'Main') {
+    $APPS = @()
+    step "Looking for installed apps to remove ($kind)" { $script:APPS = @(Get-AppxPackage -AllUsers -PackageTypeFilter $kind | Where-Object Name -Match $TRASH) }
+    foreach ($app in $APPS) {
+        if ($app.NonRemovable) {
+            Write-Host "Skipping $($app.Name), Windows does not allow removing it" -ForegroundColor DarkGray
+            continue
+        }
+        step "Removing $($app.PackageFullName)" { Remove-AppxPackage -AllUsers -Package $app.PackageFullName -ErrorAction Stop }
     }
-    step "Removing $($app.PackageFullName)" { Remove-AppxPackage -AllUsers -Package $app.PackageFullName -ErrorAction Stop }
 }
+# Stops Windows from silently installing suggested apps again
+$ContentKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+foreach ($name in 'SilentInstalledAppsEnabled', 'PreInstalledAppsEnabled', 'OemPreInstalledAppsEnabled') { setProp $ContentKey $name 0 }
+# Start pins like LinkedIn are links to apps that are not installed, so removing apps leaves them.
+# policy.txt points Windows to this file; it clears all pins once, at the next sign-in.
+step 'Writing empty Start pins layout' { Set-Content "$env:ProgramData\start_pins.json" '{"applyOnce":true,"pinnedList":[]}' -Encoding Ascii }
 $LGPO = Join-Path $PSScriptRoot "LGPO.exe"
 step 'Applying group policies...' { & $LGPO /t $PSScriptRoot\policy.txt }
 
