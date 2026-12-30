@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$benchmark = $false,
-    [switch]$work = $false
+    [switch]$work = $false,
+    [switch]$noSoftInstall
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -13,10 +14,12 @@ $isAdmin = (
 
 if (-not $isAdmin) {
     Write-Host "Requesting administrator rights, continuing in a new window..." -ForegroundColor Cyan
+    # shortcut: passes on switches only, extend it if a parameter with a value is added
+    $switches = $PSBoundParameters.GetEnumerator() | Where-Object { $_.Value -is [switch] -and $_.Value } | ForEach-Object { "-$($_.Key)" }
     try {
         Start-Process powershell.exe `
             -Verb RunAs `
-            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $(if ($benchmark) { '-benchmark' }) $(if ($work) { '-work' })"
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $switches"
     }
     catch {
         Write-Host "Could not get administrator rights: $_" -ForegroundColor Red
@@ -73,14 +76,16 @@ step 'Loading config.psd1' { $script:CONFIG = Import-PowerShellDataFile -Path $P
 # INSTALL BASE SOFTWARE
 # 0x8A150012 = source already removed
 step 'Removing msstore source from winget' { winget source remove msstore } 0x8A150012
-$SOFT = @()
-step 'Preparing software list' {
-    $script:SOFT = @(if ($benchmark) { $CONFIG.SOFT_BENCHMARK_ONLY } else { $CONFIG.SOFT })
-    if ($work) { $script:SOFT += $CONFIG.WORK_SOFT }
-}
-foreach ($i in $SOFT) {
-    # 0x8A15002B, 0x8A150061 = already installed, nothing newer
-    step "Installing $i" { winget install $i --accept-source-agreements --accept-package-agreements } 0x8A15002B, 0x8A150061
+if (!$noSoftInstall) {
+    $SOFT = @()
+    step 'Preparing software list' {
+        $script:SOFT = @(if ($benchmark) { $CONFIG.SOFT_BENCHMARK_ONLY } else { $CONFIG.SOFT })
+        if ($work) { $script:SOFT += $CONFIG.WORK_SOFT }
+    }
+    foreach ($i in $SOFT) {
+        # 0x8A15002B, 0x8A150061 = already installed, nothing newer
+        step "Installing $i" { winget install $i --accept-source-agreements --accept-package-agreements } 0x8A15002B, 0x8A150061
+    }
 }
 
 # SET PASSWD AGE UNLIMITED
@@ -96,6 +101,13 @@ setProp $ExplorerKey 'ShowTaskViewButton' 0
 setProp $ExplorerKey 'Start_IrisRecommendations' 0
 setProp "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings" 'EnabledState' 0
 setProp "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search" 'SearchboxTaskbarMode' 0
+# Everything (voidtools) replaces Windows Search, so without the software install it stays as it is
+if ($benchmark -or !$noSoftInstall) {
+    # Disabled before stopping, so that nothing can start it again in between
+    step 'Disabling Windows Search indexing (1/2)' { Set-Service WSearch -StartupType Disabled }
+    # -Force also stops services that depend on it, like Windows Media Player sharing
+    step 'Disabling Windows Search indexing (2/2)' { Stop-Service WSearch -Force }
+}
 
 if ($benchmark) {
     Write-Host "Disabling Explorer visual effects (benchmark)..." -ForegroundColor Cyan
@@ -110,7 +122,7 @@ if ($benchmark) {
 step 'Restoring old context menu (1/2)' { reg.exe add "HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32" /f /ve }
 step 'Restoring old context menu (2/2)' { reg.exe add "HKCU\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}\InprocServer32" /ve /f }
 # REMOVE TASKBAR WIDGETS
-step 'Disabling taskbar widgets' { reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds" /v EnableFeeds /t REG_DWORD /d 0 /f }
+step 'Disabling taskbar widgets' { reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Dsh" /v AllowNewsAndInterests /t REG_DWORD /d 0 /f }
 
 
 # REMOVE TRASH
@@ -148,9 +160,11 @@ foreach ($kind in 'Bundle', 'Main') {
         step "Removing $($app.PackageFullName)" { Remove-AppxPackage -AllUsers -Package $app.PackageFullName -ErrorAction Stop }
     }
 }
-# Stops Windows from silently installing suggested apps again
+# Stops Windows from silently installing suggested apps again, and turns off tips and suggestions
 $ContentKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-foreach ($name in 'SilentInstalledAppsEnabled', 'PreInstalledAppsEnabled', 'OemPreInstalledAppsEnabled') { setProp $ContentKey $name 0 }
+foreach ($name in 'SilentInstalledAppsEnabled', 'PreInstalledAppsEnabled', 'OemPreInstalledAppsEnabled', 'SubscribedContent-338389Enabled', 'SoftLandingEnabled') { setProp $ContentKey $name 0 }
+# reg.exe because the key does not exist on a fresh Windows and setProp does not create keys
+step 'Disabling "finish setting up this device" suggestions' { reg.exe add "HKCU\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" /v ScoobeSystemSettingEnabled /t REG_DWORD /d 0 /f }
 # Start pins like LinkedIn are links to apps that are not installed, so removing apps leaves them.
 # policy.txt points Windows to this file; it clears all pins once, at the next sign-in.
 step 'Writing empty Start pins layout' { Set-Content "$env:ProgramData\start_pins.json" '{"applyOnce":true,"pinnedList":[]}' -Encoding Ascii }
